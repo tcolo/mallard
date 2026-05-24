@@ -1,0 +1,163 @@
+version: "3.9"
+
+# Full Quack HA + OLAP stack for local development.
+#
+# Services:
+#   duckdb-primary   – OLTP primary Quack server (port 9999)
+#   duckdb-standby   – OLTP standby Quack server (port 9998)
+#   duckdb-reader0   – OLAP reader shard 0 (port 9992)
+#   duckdb-reader1   – OLAP reader shard 1 (port 9993)
+#   duckdb-catalog   – DuckLake catalog node, served via Quack (port 9994)
+#   ha-coordinator   – HA coordinator (port 8080)
+#   quack-gateway    – OLTP Quack gateway (port 9990)
+#   query-router     – OLAP query router (port 9991)
+#
+# DuckDB is started with a small shell script that loads the quack extension
+# and calls quack_serve(). Adjust the image to your DuckDB container of choice.
+
+x-duckdb-base: &duckdb-base
+  image: ghcr.io/duckdb/duckdb:v1.5.3        # replace with your preferred image
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "curl", "-sf", "http://localhost:${PORT:-9999}/health"]
+    interval: 5s
+    timeout: 3s
+    retries: 5
+
+services:
+  # ── OLTP nodes ──────────────────────────────────────────────────────────────
+  duckdb-primary:
+    <<: *duckdb-base
+    ports: ["9999:9999"]
+    environment:
+      PORT: 9999
+      QUACK_TOKEN: my-secret-token
+    command: >
+      duckdb -c "
+        LOAD quack;
+        CALL quack_serve('quack:0.0.0.0:9999', token = 'my-secret-token');
+        SELECT 'primary running' AS status;
+      "
+
+  duckdb-standby:
+    <<: *duckdb-base
+    ports: ["9998:9998"]
+    environment:
+      PORT: 9998
+      QUACK_TOKEN: my-secret-token
+    command: >
+      duckdb -c "
+        LOAD quack;
+        CALL quack_serve('quack:0.0.0.0:9998', token = 'my-secret-token');
+        SELECT 'standby running' AS status;
+      "
+
+  # ── OLAP readers ────────────────────────────────────────────────────────────
+  duckdb-reader0:
+    <<: *duckdb-base
+    ports: ["9992:9992"]
+    environment:
+      PORT: 9992
+    command: >
+      duckdb -c "
+        LOAD quack;
+        LOAD ducklake;
+        ATTACH 'ducklake:quack:duckdb-catalog:9994' AS lake;
+        CALL quack_serve('quack:0.0.0.0:9992', token = 'my-secret-token');
+      "
+    depends_on:
+      duckdb-catalog:
+        condition: service_healthy
+
+  duckdb-reader1:
+    <<: *duckdb-base
+    ports: ["9993:9993"]
+    environment:
+      PORT: 9993
+    command: >
+      duckdb -c "
+        LOAD quack;
+        LOAD ducklake;
+        ATTACH 'ducklake:quack:duckdb-catalog:9994' AS lake;
+        CALL quack_serve('quack:0.0.0.0:9993', token = 'my-secret-token');
+      "
+    depends_on:
+      duckdb-catalog:
+        condition: service_healthy
+
+  # ── DuckLake catalog ────────────────────────────────────────────────────────
+  # The catalog is itself a DuckDB instance served via Quack, storing DuckLake
+  # metadata. This avoids the Postgres type-impedance mismatch.
+  duckdb-catalog:
+    <<: *duckdb-base
+    ports: ["9994:9994"]
+    environment:
+      PORT: 9994
+    volumes:
+      - catalog-data:/data
+    command: >
+      duckdb /data/catalog.duckdb -c "
+        LOAD quack;
+        LOAD ducklake;
+        CALL quack_serve('quack:0.0.0.0:9994', token = 'my-secret-token');
+      "
+
+  # ── Go services ─────────────────────────────────────────────────────────────
+  ha-coordinator:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.coordinator
+    ports: ["8080:8080"]
+    command:
+      - -primary=duckdb-primary:9999
+      - -standby=duckdb-standby:9998
+      - -listen=:8080
+      - -interval=2s
+      - -fail-threshold=3
+      - -auto-promote=true
+      - -promote-hook=http://quack-gateway:9990/api/topology/refresh
+    depends_on:
+      duckdb-primary:
+        condition: service_healthy
+      duckdb-standby:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  quack-gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.gateway
+    ports: ["9990:9990"]
+    command:
+      - -listen=:9990
+      - -coordinator=http://ha-coordinator:8080
+      - -token=my-secret-token
+      - -read-balance=round-robin
+      - -cache-ttl=2s
+    depends_on:
+      ha-coordinator:
+        condition: service_healthy
+
+  query-router:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.router
+    ports: ["9991:9991"]
+    command:
+      - -listen=:9991
+      - -readers=duckdb-reader0:9992,duckdb-reader1:9993
+      - -partition-col=date
+      - -catalog=duckdb-catalog:9994
+      - -token=my-secret-token
+    depends_on:
+      duckdb-reader0:
+        condition: service_healthy
+      duckdb-reader1:
+        condition: service_healthy
+
+volumes:
+  catalog-data:
